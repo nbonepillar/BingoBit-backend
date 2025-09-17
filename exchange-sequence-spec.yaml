@@ -1,0 +1,531 @@
+# exchange-sequence-spec.yaml
+# Formalized specification (HTTP / Kafka / Redis / WebSocket)
+# - Do not change original sequence diagram logic (no add/remove)
+# - Specify Method, URL, Headers, Query, Body, Response, Status Code, and Examples for each communication between participants
+# - Include Kafka topics, Redis keys, WebSocket event schema
+#
+# Usage: This file is for documentation/automation/test spec purposes.
+# Can be converted to OpenAPI / JSON Schema for test case generation if needed.
+
+version: "1.0"
+meta:
+  title: "Exchange sequence - formalized API/Kafka/Redis/WebSocket spec"
+  author: "Assistant"
+  date: "2025-09-17"
+  note: "Do not alter sequence logic. This file only formalizes payloads/headers/endpoints."
+
+services:
+  - id: frontend
+    name: Frontend/Mobile
+    role: client
+  - id: apigw
+    name: API Gateway Service
+    role: ingress
+  - id: usersvc
+    name: User Service
+    role: auth
+  - id: trading
+    name: Trading Service
+    role: order-manager
+  - id: wallet
+    name: Wallet Service
+    role: balance-check
+  - id: kafka
+    name: Kafka
+    role: message-broker
+  - id: obengine
+    name: Order Book Engine Service
+    role: market-matching
+  - id: redis
+    name: Redis
+    role: ephemeral-store
+  - id: mktdata
+    name: Market Data Service
+    role: market-aggregation
+  - id: notify
+    name: Notification Service
+    role: notifications
+
+common_headers:
+  - name: Content-Type
+    value: application/json; charset=utf-8
+    required: true
+  - name: X-Request-ID
+    value: uuid
+    required: false
+    note: "Used for end-to-end tracing if provided by client"
+  - name: X-Correlation-ID
+    value: uuid
+    required: false
+  - name: Authorization
+    value: "Bearer <jwt_token>"
+    required: false
+    note: "Original diagram included user_token in body. Authorization is optional/alternative."
+
+types:
+  decimal_string:
+    type: string
+    pattern: '^[0-9]+(\.[0-9]+)?$'
+    description: "Amount/quantity represented as a decimal string (precision defined by service rules)"
+  pair:
+    type: string
+    pattern: '^[A-Z0-9]+-[A-Z0-9]+$'
+    example: "BTC-USDT"
+
+http_endpoints:
+  - id: FE_POST_api_orders
+    from: Frontend/Mobile
+    to: API Gateway Service
+    description: "Entry point for user to create an order"
+    method: POST
+    url: /api/orders
+    headers:
+      - <<: *common_headers
+      - name: Authorization
+        value: "Bearer <jwt_token>"
+        required: false
+        note: "Original: user_token included in body, Authorization is allowed (recommended)"
+    request:
+      contentType: application/json
+      schema:
+        type: object
+        required: [pair, operation, type, quantity, price, user_token]
+        properties:
+          request_id:
+            type: string
+            format: uuid
+            description: "Client-generated ID (for deduplication/tracing)"
+          pair: *pair
+          operation:
+            type: integer
+            enum: [0,1]
+            description: "0 = buy, 1 = sell"
+            example: 0
+          type:
+            type: integer
+            enum: [0,1]
+            description: "0 = limit, 1 = market"
+            example: 0
+          quantity:
+            <<: *decimal_string
+            example: "0.001"
+          price:
+            <<: *decimal_string
+            example: "50000"
+            description: "Price for limit order (optional/ignored for market orders)"
+          user_token:
+            type: string
+            description: "jwt_token from original diagram (required)"
+          timestamp:
+            type: integer
+            description: "epoch seconds (client timestamp, optional)"
+    responses:
+      201:
+        description: Created - order accepted (after auth and balance check)
+        body:
+          type: object
+          properties:
+            order_id: { type: integer, example: 456 }
+            status: { type: string, example: "created" }
+            request_id: { type: string, example: "uuid-from-client" }
+            message: { type: string, example: "order accepted for processing" }
+      400:
+        description: Bad Request - schema validation error
+      401:
+        description: Unauthorized - auth failed (e.g. token expired)
+      422:
+        description: Unprocessable - business error (e.g. invalid pair)
+      500:
+        description: Internal Server Error
+
+  - id: APIGW_POST_auth_verify
+    from: API Gateway Service
+    to: User Service
+    description: "API Gateway requests token verification from User Service"
+    method: POST
+    url: /auth/verify
+    headers:
+      - <<: *common_headers
+    request:
+      contentType: application/json
+      schema:
+        type: object
+        required: [token]
+        properties:
+          token:
+            type: string
+            description: "JWT or session token (sent in body in original scenario)"
+    responses:
+      200:
+        description: Auth success
+        body:
+          type: object
+          properties:
+            user_id: { type: integer, example: 123 }
+            authenticated: { type: boolean, example: true }
+            username: { type: string, example: "user123" }
+            roles:
+              type: array
+              items: { type: string }
+              example: ["trader"]
+      401:
+        description: Auth failed (unauthorized)
+        body:
+          type: object
+          properties:
+            authenticated: { type: boolean, example: false }
+            error: { type: string, example: "invalid_token" }
+
+  - id: APIGW_POST_trading_order
+    from: API Gateway Service
+    to: Trading Service
+    description: "Forward order creation to Trading Service after auth success"
+    method: POST
+    url: /trading/order
+    headers:
+      - <<: *common_headers
+    request:
+      contentType: application/json
+      schema:
+        type: object
+        required: [request_id, user_id, pair, operation, type, quantity, price, timestamp]
+        properties:
+          request_id: { type: string, format: uuid, description: "X-Request-ID forwarding" }
+          user_id: { type: integer }
+          pair: *pair
+          operation:
+            type: integer
+            enum: [0,1]
+          type:
+            type: integer
+            enum: [0,1]
+          quantity: <<: *decimal_string
+          price: <<: *decimal_string
+          timestamp:
+            type: integer
+            description: "epoch seconds"
+    responses:
+      202:
+        description: Accepted - order processing started (async)
+        body:
+          type: object
+          properties:
+            order_id: { type: integer, example: 456 }
+            status: { type: string, example: "processing" }
+            message: { type: string, example: "order queued" }
+      400:
+        description: Bad Request
+      403:
+        description: Forbidden - user banned, etc.
+      500:
+        description: Internal Server Error
+
+  - id: TRADING_GET_wallet_balance
+    from: Trading Service
+    to: Wallet Service
+    description: "Check user balance before order (original diagram: GET /wallet/balance with body)"
+    method: GET
+    url: /wallet/balance
+    headers:
+      - <<: *common_headers
+    query:
+      - name: user_id
+        type: integer
+        required: true
+      - name: currency
+        type: string
+        required: true
+    request:
+      note: "Original showed body {user_id:123,currency:USDT}. REST convention allows query param or GET body, here query is suggested."
+    responses:
+      200:
+        description: Return balance
+        body:
+          type: object
+          properties:
+            user_id: { type: integer, example: 123 }
+            currency: { type: string, example: "USDT" }
+            actual: { type: string, example: "1000.50", description: "Total balance (string decimal)" }
+            orders: { type: string, example: "50.00", description: "Amount locked in open orders" }
+            available: { type: string, example: "950.50", description: "Available balance (actual - orders)" }
+      400:
+        description: Bad Request
+      404:
+        description: User or wallet not found
+
+kafka_topics:
+  - name: order.created
+    producer: Trading Service
+    consumers:
+      - Order Book Engine Service
+    key: order_id
+    schema:
+      type: object
+      required: [order_id, user_id, pair, operation, type, quantity, price, timestamp, request_id]
+      properties:
+        order_id: { type: integer }
+        request_id: { type: string, format: uuid }
+        user_id: { type: integer }
+        pair: *pair
+        operation: { type: integer, enum: [0,1] }
+        type: { type: integer, enum: [0,1] }
+        quantity: <<: *decimal_string
+        price: <<: *decimal_string
+        timestamp: { type: integer, description: "epoch seconds" }
+        status: { type: string, example: "created" }
+    example:
+      order_id: 456
+      request_id: "11111111-2222-3333-4444-555555555555"
+      user_id: 123
+      pair: "BTC-USDT"
+      operation: 0
+      type: 0
+      quantity: "0.001"
+      price: "50000"
+      timestamp: 1640995200
+      status: "created"
+
+  - name: order.accepted
+    producer: Order Book Engine Service
+    consumers:
+      - Trading Service
+      - Notification Service
+    key: order_id
+    schema:
+      type: object
+      required: [order_id, status, timestamp]
+      properties:
+        order_id: { type: integer }
+        status: { type: string, enum: ["accepted","rejected"] }
+        timestamp: { type: integer }
+        details:
+          type: object
+          description: "Additional metadata"
+    example:
+      order_id: 456
+      status: "accepted"
+      timestamp: 1640995200
+
+  - name: order.matched
+    producer: Order Book Engine Service
+    consumers:
+      - Trading Service
+      - Market Data Service
+    key: order_id
+    schema:
+      type: object
+      required: [order_id, matched_order_id, quantity, price, fee_rate, timestamp]
+      properties:
+        order_id: { type: integer }
+        matched_order_id: { type: integer }
+        quantity: <<: *decimal_string
+        price: <<: *decimal_string
+        fee_rate: { type: string, example: "0.001" }
+        timestamp: { type: integer }
+    example:
+      order_id: 456
+      matched_order_id: 789
+      quantity: "0.001"
+      price: "50100"
+      fee_rate: "0.001"
+      timestamp: 1640995201
+
+  - name: trade.completed
+    producer: Trading Service
+    consumers:
+      - Notification Service
+      - Market Data Service
+    key: execution_result_id
+    schema:
+      type: object
+      required: [order_id, execution_result_id, quantity, price, fee_amount, status, transaction_id, buyer_id, seller_id, timestamp]
+      properties:
+        order_id: { type: integer }
+        execution_result_id: { type: integer }
+        buyer_id: { type: integer }
+        seller_id: { type: integer }
+        quantity: <<: *decimal_string
+        price: <<: *decimal_string
+        fee_amount: <<: *decimal_string
+        transaction_id: { type: string }
+        status: { type: string, enum: ["completed", "partial", "failed"] }
+        timestamp: { type: integer }
+    example:
+      order_id: 456
+      execution_result_id: 999
+      buyer_id: 123
+      seller_id: 456
+      quantity: "0.001"
+      price: "50100"
+      fee_amount: "0.0501"
+      transaction_id: "tx_789"
+      status: "completed"
+      timestamp: 1640995202
+
+redis_keys:
+  - key_pattern: "orderbook:{pair}"
+    usage: "Order book snapshot per pair - RedisJSON / Hash recommended"
+    structure:
+      type: object
+      properties:
+        pair: *pair
+        timestamp_ms: { type: integer, description: "last update epoch ms" }
+        sells:
+          type: array
+          items:
+            type: object
+            properties:
+              price: <<: *decimal_string
+              quantity: <<: *decimal_string
+        buys:
+          type: array
+          items:
+            type: object
+            properties:
+              price: <<: *decimal_string
+              quantity: <<: *decimal_string
+    example:
+      key: "orderbook:BTC-USDT"
+      value:
+        pair: "BTC-USDT"
+        timestamp_ms: 1640995201000
+        sells:
+          - { price: "50100", quantity: "0.499" }
+        buys:
+          - { price: "50000", quantity: "0.001" }
+
+  - key_pattern: "market_data:{pair}"
+    usage: "Processed market data (stack, trades, stats)"
+    structure:
+      type: object
+      properties:
+        pair: *pair
+        timestamp_ms: { type: integer }
+        stack:
+          type: object
+          properties:
+            sells: { type: array, items: { type: object } }
+            buys: { type: array, items: { type: object } }
+        trades:
+          type: array
+          items:
+            type: object
+            properties:
+              price: <<: *decimal_string
+              quantity: <<: *decimal_string
+              timestamp: { type: integer }
+        stats:
+          type: object
+          properties:
+            volume_24h: <<: *decimal_string
+            price_change: { type: string }
+    example:
+      key: "market_data:BTC-USDT"
+      value:
+        pair: "BTC-USDT"
+        timestamp_ms: 1640995201000
+        stack:
+          sells: [{ price: "50100", quantity: "0.499" }]
+          buys: []
+        trades:
+          - { price: "50100", quantity: "0.001", timestamp: 1640995201 }
+        stats:
+          volume_24h: "100.5"
+          price_change: "+2.5%"
+
+websocket:
+  path: /ws
+  transport: "WebSocket via API Gateway (APIGateway maintains client connection)"
+  auth: "Connection may require Authorization header or session cookie"
+  events:
+    - name: executed_order_notification
+      direction: server->client
+      description: "Order execution notification (NotificationService -> APIGW -> Frontend)"
+      schema:
+        type: object
+        required: [kind, order]
+        properties:
+          kind: { type: string, example: "executed_order_notification" }
+          order:
+            type: object
+            properties:
+              id: { type: integer }
+              state: { type: integer, description: "Order state code (e.g. 1 = executed)" }
+              executed: { type: boolean }
+              quantity_left: <<: *decimal_string
+              matched_amount: <<: *decimal_string
+              price: <<: *decimal_string
+              timestamp_ms: { type: integer }
+      example:
+        kind: "executed_order_notification"
+        order:
+          id: 456
+          state: 1
+          executed: true
+          quantity_left: "0"
+          matched_amount: "0.001"
+          price: "50100"
+          timestamp_ms: 1640995202000
+
+    - name: stack
+      direction: server->client
+      description: "Orderbook stack update (APIGateway -> Frontend)"
+      schema:
+        type: object
+        required: [kind, pair, stack, ts]
+        properties:
+          kind: { type: string, example: "stack" }
+          pair: *pair
+          stack:
+            type: object
+            properties:
+              sells:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    price: <<: *decimal_string
+                    quantity: <<: *decimal_string
+              buys:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    price: <<: *decimal_string
+                    quantity: <<: *decimal_string
+          ts: { type: integer, description: "epoch ms" }
+      example:
+        kind: "stack"
+        pair: "BTC-USDT"
+        stack:
+          sells: [{ price: "50100", quantity: "0.499" }]
+          buys: []
+        ts: 1640995201000
+
+orderbook_engine_internal:
+  description: "Internal operations of Order Book Engine (preserve original logic)"
+  operations:
+    - name: LimitOrderAdd
+      when: "type == 0 (Limit)"
+      action:
+        - Add node to Red-Black Tree (price, order_id, quantity, side)
+        - Persist snapshot to Redis key: orderbook:{pair}
+        - Produce Kafka topic: order.accepted {order_id, status: accepted, timestamp}
+    - name: MarketOrderMatch
+      when: "type == 1 (Market)"
+      action:
+        - Iterate opposing side in RB-Tree, match until quantity exhausted
+        - For each match: produce order.matched (order_id, matched_order_id, matched_quantity, price, fee_rate, timestamp)
+        - Update RB-Tree entries (decrease/remove matched orders)
+        - Persist updated snapshot to Redis orderbook:{pair}
+        - If partial fill remains -> continue processing or publish partial accepted
+    - data_structures:
+      - RB_Tree:
+          description: "Price priority tree (in-memory): buys = highest price first, sells = lowest price first"
+      - persistence:
+          - redis: orderbook:{pair} JSON snapshot
+          - kafka: events for downstream consumers
+
+error_flows_and_responses:
+  - name: insufficient_balance
+    origin: Trading Service -> APIGateway
